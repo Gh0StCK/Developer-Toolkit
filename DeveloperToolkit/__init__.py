@@ -1,25 +1,28 @@
 bl_info = {
     "name": "Developer Toolkit",
-    "blender": (3, 0, 0),
+    "blender": (5, 1, 0),
     "category": "Development",
     "author": "Stanislav Kolesnikov",
-    "version": (1, 0, 0),
+    "version": (1, 1, 0),
     "description": "Инструменты для разработки аддонов Blender. Перезагрузка аддонов из исходников без ручного ZIP.",
     "location": "View 3D > Sidebar > Dev",
 }
 
 import bpy
+import ast
 import os
 import sys
 import zipfile
 import tempfile
 import datetime
 import pathlib
+from itertools import count
 
 from bpy.props import (
     StringProperty,
     BoolProperty,
     IntProperty,
+    EnumProperty,
     PointerProperty,
     CollectionProperty,
 )
@@ -27,6 +30,21 @@ from bpy.types import Operator, Panel, PropertyGroup, UIList
 
 
 # ------------------------- УТИЛИТЫ -------------------------
+
+_NEVER_RELOADED = "Еще не перезагружался"
+
+def _blender_remove_addon(module: str):
+    """Отключить и удалить аддон из Blender по имени модуля."""
+    if module in bpy.context.preferences.addons:
+        try:
+            bpy.ops.preferences.addon_disable(module=module)
+        except Exception:
+            pass
+    try:
+        bpy.ops.preferences.addon_remove(module=module)
+    except Exception:
+        pass
+
 
 def force_full_ui_refresh():
     """Принудительно обновить интерфейс Blender (все области/регионы)."""
@@ -42,6 +60,30 @@ def force_full_ui_refresh():
                 area.tag_redraw()
             for region in area.regions:
                 region.tag_redraw()
+
+
+def clear_python_console(context):
+    """Очистить Python-консоль, если она доступна в текущем UI."""
+    window = getattr(context, "window", None)
+    if not window or not window.screen:
+        return
+
+    console_area = next((a for a in window.screen.areas if a.type == 'CONSOLE'), None)
+    if not console_area:
+        return
+
+    console_region = next((r for r in console_area.regions if r.type == 'WINDOW'), None)
+    if not console_region:
+        return
+
+    with context.temp_override(window=window, area=console_area, region=console_region):
+        bpy.ops.console.clear()
+
+
+def safe_delete_attr(obj, attr_name: str):
+    """Удалить атрибут, если он существует."""
+    if hasattr(obj, attr_name):
+        delattr(obj, attr_name)
 
 
 def get_addon_item(context, index):
@@ -64,6 +106,80 @@ def validate_addon_path(path: str) -> tuple[bool, str]:
     return True, ""
 
 
+def read_addon_bl_info(addon_path: str):
+    """Прочитать словарь bl_info из __init__.py аддона."""
+    init_file = os.path.join(addon_path, "__init__.py")
+    try:
+        with open(init_file, "r", encoding="utf-8") as f:
+            source = f.read()
+        tree = ast.parse(source, filename=init_file)
+        for node in tree.body:
+            if not isinstance(node, ast.Assign):
+                continue
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "bl_info":
+                    data = ast.literal_eval(node.value)
+                    if isinstance(data, dict):
+                        return data
+        return None
+    except Exception:
+        return None
+
+
+def read_addon_display_name(addon_path: str, fallback: str) -> str:
+    """Прочитать bl_info['name'] из __init__.py аддона."""
+    info = read_addon_bl_info(addon_path)
+    if isinstance(info, dict):
+        value = info.get("name")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return fallback
+
+
+def get_addon_source_stamp(addon_path: str) -> str:
+    """Вернуть штамп __init__.py для детекции изменений."""
+    init_file = os.path.join(addon_path, "__init__.py")
+    try:
+        return str(os.stat(init_file).st_mtime_ns)
+    except Exception:
+        return ""
+
+
+def get_addon_identity_from_info(info, fallback_name: str) -> str:
+    """Вернуть идентичность аддона из словаря bl_info: name+author."""
+    if not isinstance(info, dict):
+        return f"name:{(fallback_name or '').strip()}|author:"
+    name = info.get("name")
+    author = info.get("author")
+    norm_name = (name.strip() if isinstance(name, str) else (fallback_name or "")).strip()
+    norm_author = (author.strip() if isinstance(author, str) else "").strip()
+    return f"name:{norm_name}|author:{norm_author}"
+
+
+def get_addon_identity(addon_path: str, fallback_name: str) -> str:
+    """Прочитать bl_info и вернуть идентичность аддона."""
+    return get_addon_identity_from_info(read_addon_bl_info(addon_path), fallback_name)
+
+
+def sanitize_module_name(raw_name: str, fallback: str = "addon") -> str:
+    """Сделать безопасное имя модуля: убрать пробелы и недопустимые символы, сохранить регистр."""
+    cleaned = "".join(ch for ch in (raw_name or "") if ch.isalnum() or ch == "_")
+    if not cleaned:
+        cleaned = fallback
+    return cleaned
+
+
+def make_unique_module_name(context, base_name: str) -> str:
+    """Вернуть уникальное имя модуля среди уже добавленных аддонов."""
+    existing = {item.name for item in context.scene.dev_toolkit_addons}
+    if base_name not in existing:
+        return base_name
+    for idx in count(2):
+        candidate = f"{base_name}{idx}"
+        if candidate not in existing:
+            return candidate
+
+
 class AddonValidator:
     """Валидатор и фабрика элементов списка аддонов."""
 
@@ -75,23 +191,59 @@ class AddonValidator:
         ok, err = validate_addon_path(addon_path)
         if not ok:
             return False, err
-        # Проверка на дубликат имени
+        normalized_path = os.path.normcase(os.path.normpath(addon_path))
         for item in context.scene.dev_toolkit_addons:
+            if os.path.normcase(os.path.normpath(item.path)) == normalized_path:
+                return False, "Эта папка уже добавлена в список."
             if item.name == addon_module:
-                return False, f"Аддон {addon_module} уже в списке."
+                return False, f"Аддон с модулем '{addon_module}' уже в списке."
         return True, ""
 
     @staticmethod
-    def create_addon_item(context, addon_module: str, addon_path: str):
+    def create_addon_item(context, addon_module: str, addon_path: str, display_name: str):
         """Создать новый элемент списка аддонов."""
         item = context.scene.dev_toolkit_addons.add()
         item.name = addon_module
+        item.display_name = display_name
         item.path = addon_path
         item.is_enabled = addon_module in context.preferences.addons
         item.auto_reload = True
-        item.last_reload = "Еще не перезагружался"
-        force_full_ui_refresh()
+        item.last_reload = _NEVER_RELOADED
+        item.source_stamp = get_addon_source_stamp(addon_path)
+        item.source_identity = get_addon_identity(addon_path, display_name)
+        item.identity_mismatch = False
         return item
+
+
+def update_module_names(self, context):
+    """Пересчитать имена модулей всех аддонов при смене режима."""
+    used_names = set()
+    for item in context.scene.dev_toolkit_addons:
+        if not item.path:
+            continue
+        old_name = item.name
+        folder_module = ''.join(
+            c for c in os.path.basename(item.path) if (c.isalnum() or c == '_')
+        ) or "addon"
+        display = item.display_name or read_addon_display_name(item.path, folder_module)
+        if self.module_name_mode == 'BL_INFO':
+            base = sanitize_module_name(display, fallback=folder_module)
+        else:
+            base = sanitize_module_name(folder_module, fallback="addon")
+        candidate = base
+        idx = 2
+        while candidate in used_names:
+            candidate = f"{base}{idx}"
+            idx += 1
+        used_names.add(candidate)
+
+        if old_name and old_name != candidate:
+            item.prev_name = old_name
+            item.is_enabled = False
+            item.last_reload = _NEVER_RELOADED
+
+        item.name = candidate
+    force_full_ui_refresh()
 
 
 # ------------------------- ДАННЫЕ -------------------------
@@ -108,13 +260,28 @@ class AddonDevToolkitSettings(PropertyGroup):
         description="Очищать консоль Python перед перезагрузкой",
         default=True,
     )
+    module_name_mode: EnumProperty(
+        name="Как назвать папку в Blender",
+        description="Выберите, как формировать внутреннее имя аддона при установке",
+        items=[
+            ('BL_INFO', "Авто (рекомендуется)", "Берет название из аддона и делает безопасное имя без пробелов"),
+            ('FOLDER', "Как у выбранной папки", "Использует имя выбранной папки"),
+        ],
+        default='BL_INFO',
+        update=update_module_names,
+    )
 
 
 class AddonItem(PropertyGroup):
     """Элемент списка аддонов."""
     name: StringProperty(
+        name="Имя модуля",
+        description="Техническое имя модуля (используется для включения/отключения)",
+        default="",
+    )
+    display_name: StringProperty(
         name="Имя аддона",
-        description="Имя модуля аддона (используется для включения/отключения)",
+        description="Отображаемое название из bl_info['name']",
         default="",
     )
     path: StringProperty(
@@ -138,6 +305,26 @@ class AddonItem(PropertyGroup):
         description="Время последней перезагрузки аддона",
         default="",
     )
+    prev_name: StringProperty(
+        name="Предыдущее имя модуля",
+        description="Имя модуля до смены режима, используется для удаления старой установки",
+        default="",
+    )
+    source_stamp: StringProperty(
+        name="Штамп исходников",
+        description="Внутренний штамп для определения изменений __init__.py",
+        default="",
+    )
+    source_identity: StringProperty(
+        name="Идентичность исходника",
+        description="Внутренний идентификатор аддона (name+author из bl_info)",
+        default="",
+    )
+    identity_mismatch: BoolProperty(
+        name="Конфликт идентичности",
+        description="В папке обнаружен другой аддон",
+        default=False,
+    )
 
 
 # ------------------------- ОПЕРАТОРЫ -------------------------
@@ -145,51 +332,57 @@ class AddonItem(PropertyGroup):
 class DEV_OT_AddAddon(Operator):
     """Добавить аддон в список для разработки."""
     bl_idname = "dev.add_addon"
-    bl_label = "Добавить аддон"
-    bl_options = {'REGISTER', 'UNDO'}
+    bl_label = "Добавить папку аддона"
+    bl_description = "Добавить директорию аддона в список для быстрой перезагрузки"
+    bl_options = {'UNDO'}
+
     filepath: StringProperty(
-        name="Файл аддона",
-        description="Выберите __init__.py или папку аддона",
+        name="Путь к исходникам",
+        description="Полный путь к директории с исходниками аддона",
         default="",
-        subtype='FILE_PATH',
+        subtype='DIR_PATH',
     )
     directory: StringProperty(name="Директория", subtype='DIR_PATH')
     filter_folder: BoolProperty(default=True, options={'HIDDEN'})
-    filter_glob: StringProperty(default="__init__.py;*.py", options={'HIDDEN'})
 
     def invoke(self, context, event):
-        # Открываем стандартный файловый браузер без промежуточных окон
+        self.filepath = ""
+        self.directory = ""
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 
     def execute(self, context):
-        # Если пользователь отменил выбор
-        chosen = os.path.normpath(self.filepath or self.directory or "")
-        if not chosen:
-            self.report({'WARNING'}, "Файл не выбран")
+        normalized_path = os.path.normpath(self.filepath or self.directory or "")
+        folder_module = ''.join(
+            c for c in os.path.basename(normalized_path) if (c.isalnum() or c == '_')
+        )
+
+        if not folder_module:
+            self.report({'ERROR'}, "Не удалось определить имя модуля из имени папки")
             return {'CANCELLED'}
 
-        # Получаем директорию аддона и его имя
-        addon_dir = chosen if os.path.isdir(chosen) else os.path.dirname(chosen)
-        addon_dir = os.path.normpath(addon_dir)
-        if not os.path.exists(addon_dir):
-            self.report({'ERROR'}, f"Путь не существует: {addon_dir}")
+        display_name = read_addon_display_name(normalized_path, folder_module)
+        settings = context.scene.dev_toolkit_settings
+
+        if settings.module_name_mode == 'BL_INFO':
+            base_module = sanitize_module_name(display_name, fallback=folder_module)
+        else:
+            base_module = sanitize_module_name(folder_module, fallback="addon")
+
+        addon_module = make_unique_module_name(context, base_module)
+
+        is_valid, error_message = AddonValidator.validate_addon_data(
+            addon_module, normalized_path, context
+        )
+        if not is_valid:
+            self.report({'ERROR'}, error_message)
             return {'CANCELLED'}
-        addon_name = os.path.basename(addon_dir)
 
-        # Здесь при желании можно добавить строгую проверку на __init__.py
-        # init_path = os.path.join(addon_dir, "__init__.py")
-        # if not os.path.exists(init_path): ...
-
-        # Проверка на дубликат
-        for item in context.scene.dev_toolkit_addons:
-            if item.name == addon_name:
-                self.report({'ERROR'}, f"Аддон {addon_name} уже в списке.")
-                return {'CANCELLED'}
-
-        AddonValidator.create_addon_item(context, addon_name, addon_dir)
+        AddonValidator.create_addon_item(context, addon_module, normalized_path, display_name)
+        # Автовыбор нового аддона в списке
+        context.scene.dev_toolkit_addon_index = len(context.scene.dev_toolkit_addons) - 1
         force_full_ui_refresh()
-        self.report({'INFO'}, f"Аддон {addon_name} добавлен в список")
+        self.report({'INFO'}, f"Аддон {display_name} добавлен в список (модуль: {addon_module})")
         return {'FINISHED'}
 
 
@@ -197,6 +390,7 @@ class DEV_OT_RemoveAddon(Operator):
     """Удалить аддон из списка."""
     bl_idname = "dev.remove_addon"
     bl_label = "Удалить из списка"
+    bl_description = "Удалить аддон из списка отслеживания (файлы на диске не удаляются)"
     bl_options = {'REGISTER', 'UNDO'}
 
     addon_index: IntProperty()
@@ -204,8 +398,13 @@ class DEV_OT_RemoveAddon(Operator):
     def execute(self, context):
         addons = context.scene.dev_toolkit_addons
         if 0 <= self.addon_index < len(addons):
-            addon_name = addons[self.addon_index].name
+            addon = addons[self.addon_index]
+            addon_name = addon.display_name or addon.name
+            for module in {n for n in (addon.prev_name, addon.name) if n}:
+                _blender_remove_addon(module)
             addons.remove(self.addon_index)
+            if context.scene.dev_toolkit_addon_index >= len(addons):
+                context.scene.dev_toolkit_addon_index = max(0, len(addons) - 1)
             self.report({'INFO'}, f"Аддон {addon_name} удален из списка")
             force_full_ui_refresh()
             return {'FINISHED'}
@@ -217,6 +416,7 @@ class DEV_OT_ReloadAddon(Operator):
     """Перезагрузить аддон из исходников."""
     bl_idname = "dev.reload_addon"
     bl_label = "Перезагрузить аддон"
+    bl_description = "Переустановить аддон из исходников и включить его в Blender"
     bl_options = {'REGISTER', 'UNDO'}
 
     addon_index: IntProperty()
@@ -270,6 +470,10 @@ class DEV_OT_ReloadAddon(Operator):
             self.report({'ERROR'}, "Неверный индекс аддона")
             return {'CANCELLED'}
 
+        # Если в папке обнаружен другой аддон — сбросим флаг, reload пройдёт с новым именем
+        if addon_item.identity_mismatch:
+            addon_item.identity_mismatch = False
+
         source_dir = addon_item.path
         addon_name = addon_item.name
 
@@ -284,10 +488,7 @@ class DEV_OT_ReloadAddon(Operator):
             bpy.ops.wm.save_mainfile()
         if settings.clear_console:
             try:
-                bpy.ops.console.clear({'window': context.window,
-                                       'screen': context.window.screen,
-                                       'area': next(a for a in context.window.screen.areas if a.type == 'CONSOLE'),
-                                       'region': next(r for r in next(a for a in context.window.screen.areas if a.type == 'CONSOLE').regions if r.type == 'WINDOW')})
+                clear_python_console(context)
             except Exception:
                 pass
 
@@ -299,14 +500,22 @@ class DEV_OT_ReloadAddon(Operator):
                 self.report({'ERROR'}, "ZIP-архив не был создан")
                 return {'CANCELLED'}
 
-            # Отключение
+            prev_name = addon_item.prev_name
+            if prev_name and prev_name != addon_name:
+                _blender_remove_addon(prev_name)
+                self.clean_addon_modules(prev_name)
+                addon_item.prev_name = ""
+
             if addon_name in context.preferences.addons:
                 if not self.skip_unregister:
                     try:
                         bpy.ops.preferences.addon_disable(module=addon_name)
                     except Exception:
                         pass
-            # Чистка модулей всегда
+                try:
+                    bpy.ops.preferences.addon_remove(module=addon_name)
+                except Exception:
+                    pass
             self.clean_addon_modules(addon_name)
 
             # Установка и включение
@@ -326,7 +535,10 @@ class DEV_OT_ReloadAddon(Operator):
                 pass
 
         addon_item.last_reload = datetime.datetime.now().strftime("%H:%M:%S")
-        self.report({'INFO'}, f"Аддон {addon_name} перезагружен")
+        addon_item.source_stamp = get_addon_source_stamp(source_dir)
+        addon_item.source_identity = get_addon_identity(source_dir, addon_item.display_name or addon_name)
+        addon_item.identity_mismatch = False
+        self.report({'INFO'}, f"Аддон {addon_item.display_name or addon_name} перезагружен")
         force_full_ui_refresh()
         return {'FINISHED'}
 
@@ -335,6 +547,7 @@ class DEV_OT_ReloadSelectedAddons(Operator):
     """Перезагрузить все отмеченные аддоны."""
     bl_idname = "dev.reload_selected_addons"
     bl_label = "Обновить выбранные"
+    bl_description = "Перезагрузить все аддоны, отмеченные флажком автообновления"
     bl_options = {'REGISTER', 'UNDO'}
 
     skip_unregister: BoolProperty(
@@ -353,53 +566,25 @@ class DEV_OT_ReloadSelectedAddons(Operator):
 
     def execute(self, context):
         reloaded = 0
+        selected = 0
         for index, addon in enumerate(context.scene.dev_toolkit_addons):
             if addon.auto_reload:
-                bpy.ops.dev.reload_addon(addon_index=index, skip_unregister=self.skip_unregister)
-                reloaded += 1
-        self.report({'INFO'}, f"Обновлено аддонов: {reloaded}")
-        return {'FINISHED'}
+                selected += 1
+                result = bpy.ops.dev.reload_addon(
+                    addon_index=index,
+                    skip_unregister=self.skip_unregister,
+                )
+                if 'FINISHED' in result:
+                    reloaded += 1
 
-
-class DEV_OT_ChangeAddonPath(Operator):
-    """Изменить путь к исходникам аддона."""
-    bl_idname = "dev.change_addon_path"
-    bl_label = "Изменить путь"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    addon_index: IntProperty()
-
-    # Используем filepath/directory для диалога
-    filepath: StringProperty(
-        name="Путь к исходникам",
-        description="Полный путь к директории с исходниками аддона",
-        default="",
-        subtype='DIR_PATH',
-    )
-    directory: StringProperty(name="Директория", subtype='DIR_PATH')
-    filter_folder: BoolProperty(default=True, options={'HIDDEN'})
-
-    def invoke(self, context, event):
-        addon = get_addon_item(context, self.addon_index)
-        if addon:
-            self.filepath = addon.path
-            self.directory = addon.path
-        context.window_manager.fileselect_add(self)
-        return {'RUNNING_MODAL'}
-
-    def execute(self, context):
-        new_path = os.path.normpath(self.filepath or self.directory or "")
-        ok, err = validate_addon_path(new_path)
-        if not ok:
-            self.report({'ERROR'}, err)
+        if selected == 0:
+            self.report({'WARNING'}, "Нет отмеченных аддонов: включите флажок автообновления в списке")
             return {'CANCELLED'}
-        addon = get_addon_item(context, self.addon_index)
-        if not addon:
-            self.report({'ERROR'}, "Неверный индекс аддона")
-            return {'CANCELLED'}
-        addon.path = new_path
-        self.report({'INFO'}, f"Путь к исходникам аддона {addon.name} обновлён")
-        force_full_ui_refresh()
+
+        if reloaded < selected:
+            self.report({'WARNING'}, f"Обновлено {reloaded} из {selected}. Проверьте сообщения об ошибках")
+        else:
+            self.report({'INFO'}, f"Обновлено аддонов: {reloaded}")
         return {'FINISHED'}
 
 
@@ -407,6 +592,7 @@ class DEV_OT_ChangeAddonName(Operator):
     """Изменить имя аддона."""
     bl_idname = "dev.change_addon_name"
     bl_label = "Изменить имя"
+    bl_description = "Изменить отображаемое имя аддона в списке"
     bl_options = {'REGISTER', 'UNDO'}
 
     addon_index: IntProperty()
@@ -417,7 +603,7 @@ class DEV_OT_ChangeAddonName(Operator):
         if not addon_item:
             self.report({'ERROR'}, "Неверный индекс аддона")
             return {'CANCELLED'}
-        self.new_name = addon_item.name
+        self.new_name = addon_item.display_name or addon_item.name
         return context.window_manager.invoke_props_dialog(self)
 
     def execute(self, context):
@@ -431,12 +617,97 @@ class DEV_OT_ChangeAddonName(Operator):
             return {'CANCELLED'}
         # Проверка на коллизию имён
         for i, it in enumerate(context.scene.dev_toolkit_addons):
-            if it.name == new_name and i != self.addon_index:
+            if it.display_name == new_name and i != self.addon_index:
                 self.report({'ERROR'}, f"Аддон с именем {new_name} уже существует")
                 return {'CANCELLED'}
-        addon_item.name = new_name
-        self.report({'INFO'}, f"Имя аддона изменено на {new_name}")
+        addon_item.display_name = new_name
+        self.report({'INFO'}, f"Отображаемое имя аддона изменено на {new_name}")
         force_full_ui_refresh()
+        return {'FINISHED'}
+
+
+class DEV_OT_AddonWarningInfo(Operator):
+    """Показать подробности предупреждения (наведите мышь)."""
+    bl_idname = "dev.addon_warning_info"
+    bl_label = ""
+    bl_options = {'INTERNAL'}
+
+    message: StringProperty(options={'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, props):
+        return props.message or ""
+
+    def execute(self, context):
+        return {'FINISHED'}
+
+
+class DEV_OT_RefreshAddonList(Operator):
+    """Обновить статусы аддонов в списке."""
+    bl_idname = "dev.refresh_addon_list"
+    bl_label = "Обновить список"
+    bl_description = "Обновить отображаемые данные: статусы включения, имена из bl_info"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        source_changed = 0
+        identity_conflicts = 0
+        invalid_paths = 0
+        for item in context.scene.dev_toolkit_addons:
+            item.is_enabled = item.name in context.preferences.addons
+            if item.path:
+                ok, _ = validate_addon_path(item.path)
+                if not ok:
+                    invalid_paths += 1
+                    continue
+                bl_info = read_addon_bl_info(item.path)
+                new_display = None
+                if isinstance(bl_info, dict):
+                    name_val = bl_info.get("name")
+                    if isinstance(name_val, str) and name_val.strip():
+                        new_display = name_val.strip()
+                if new_display:
+                    item.display_name = new_display
+                new_stamp = get_addon_source_stamp(item.path)
+                new_identity = get_addon_identity_from_info(bl_info, item.display_name or item.name)
+                if new_stamp and new_stamp != item.source_stamp:
+                    item.source_stamp = new_stamp
+                    if item.source_identity and new_identity != item.source_identity:
+                        # Другой аддон в той же папке — пересчитать имя модуля
+                        settings = context.scene.dev_toolkit_settings
+                        folder_module = ''.join(
+                            c for c in os.path.basename(item.path) if (c.isalnum() or c == '_')
+                        ) or "addon"
+                        if settings.module_name_mode == 'BL_INFO':
+                            new_base = sanitize_module_name(new_display, fallback=folder_module)
+                        else:
+                            new_base = sanitize_module_name(folder_module, fallback="addon")
+                        new_module = make_unique_module_name(context, new_base)
+                        if new_module != item.name:
+                            item.prev_name = item.name
+                            item.name = new_module
+                        item.identity_mismatch = True
+                        item.last_reload = f"Новый аддон: {new_display}. Нажмите Обновить"
+                        identity_conflicts += 1
+                    else:
+                        item.identity_mismatch = False
+                        item.last_reload = "Обнаружены изменения: нажмите Обновить"
+                    item.source_identity = new_identity
+                    source_changed += 1
+
+        force_full_ui_refresh()
+        if identity_conflicts:
+            message = f"Новые аддоны обнаружены: {identity_conflicts}. Нажмите Обновить для установки"
+            if invalid_paths:
+                message += f", невалидных путей {invalid_paths}"
+            self.report({'WARNING'}, message)
+        elif source_changed or invalid_paths:
+            message = f"Список обновлён: изменений в исходниках {source_changed}"
+            if invalid_paths:
+                message += f", невалидных путей {invalid_paths}"
+            self.report({'WARNING'}, message)
+        else:
+            self.report({'INFO'}, "Список актуален, изменений не найдено")
         return {'FINISHED'}
 
 
@@ -450,16 +721,20 @@ class DEV_UL_AddonsList(UIList):
             row = layout.row(align=True)
             row.prop(item, "auto_reload", text="")
             main_row = row.row()
-            main_row.prop(item, "name", text="", emboss=False, icon='PLUGIN')
+            main_row.prop(item, "display_name", text="", emboss=False, icon='PLUGIN')
             edit_op = row.operator("dev.change_addon_name", text="", icon='GREASEPENCIL', emboss=False)
             edit_op.addon_index = index
-            if item.is_enabled:
+            if item.identity_mismatch:
+                main_row.label(text="", icon='CANCEL')
+            elif item.prev_name:
+                main_row.label(text="", icon='ERROR')
+            elif item.is_enabled:
                 main_row.label(text="", icon='CHECKMARK')
             remove_op = row.operator("dev.remove_addon", text="", icon='X', emboss=False)
             remove_op.addon_index = index
         elif self.layout_type in {'GRID'}:
             layout.alignment = 'CENTER'
-            layout.label(text=item.name)
+            layout.label(text=item.display_name or item.name)
 
 
 class DEV_PT_DevToolkitPanel(Panel):
@@ -469,7 +744,6 @@ class DEV_PT_DevToolkitPanel(Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'Dev'
-    bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, context):
         layout = self.layout
@@ -478,9 +752,13 @@ class DEV_PT_DevToolkitPanel(Panel):
         main_box = layout.box()
 
         row = main_box.row(align=True)
-        row.operator("dev.add_addon", text="Добавить аддон", icon='ADD')
+        row.operator("dev.add_addon", text="Добавить папку аддона", icon='ADD')
+        row.separator(factor=0.3)
+        row.operator("dev.refresh_addon_list", text="", icon='FILE_REFRESH')
 
         if len(scene.dev_toolkit_addons) > 0:
+            hint_row = main_box.row(align=True)
+            hint_row.label(text="Отметьте слева аддоны для массового обновления", icon='INFO')
             row = main_box.row()
             row.template_list(
                 "DEV_UL_AddonsList", "",
@@ -488,20 +766,46 @@ class DEV_PT_DevToolkitPanel(Panel):
                 scene, "dev_toolkit_addon_index",
                 rows=3
             )
+        else:
+            empty_row = main_box.row()
+            empty_row.label(text="Список пуст. Добавьте первый аддон кнопкой выше", icon='INFO')
 
         if 0 <= scene.dev_toolkit_addon_index < len(scene.dev_toolkit_addons):
             addon = scene.dev_toolkit_addons[scene.dev_toolkit_addon_index]
             info_box = main_box.box()
 
+            status_row = info_box.row(align=True)
+            status_row.label(text="Статус:", icon='PLUGIN')
+            if addon.is_enabled:
+                status_row.label(text="Включен", icon='CHECKMARK')
+            else:
+                status_row.label(text="Отключен", icon='PAUSE')
+
             path_row = info_box.row(align=True)
-            path_row.label(text="", icon='FILE_FOLDER')
+            path_row.label(text="Путь:", icon='FILE_FOLDER')
             path_row.label(text=addon.path or "(путь не задан)")
-            path_op = path_row.operator("dev.change_addon_path", text="", icon='FILEBROWSER', emboss=False)
-            path_op.addon_index = scene.dev_toolkit_addon_index
 
             time_row = info_box.row(align=True)
-            time_row.label(text="", icon='TIME')
-            if addon.last_reload and addon.last_reload != "Еще не перезагружался":
+            time_row.label(text="Последнее обновление:", icon='TIME')
+            if addon.identity_mismatch and addon.prev_name:
+                time_row.alert = True
+                time_row.label(text="Другой аддон в папке!", icon='ERROR')
+                op = time_row.operator("dev.addon_warning_info", text="", icon='QUESTION', emboss=False)
+                op.message = f"В папке обнаружен другой аддон: {addon.display_name} (вместо '{addon.prev_name}'). Нажмите Обновить для установки с новым именем."
+            elif addon.identity_mismatch:
+                time_row.alert = True
+                time_row.label(text="Другой аддон в папке!", icon='ERROR')
+                op = time_row.operator("dev.addon_warning_info", text="", icon='QUESTION', emboss=False)
+                op.message = f"В папке обнаружен другой аддон: {addon.display_name}. Нажмите Обновить для установки."
+            elif addon.prev_name:
+                time_row.alert = True
+                time_row.label(text="Имя модуля изменилось!", icon='ERROR')
+                op = time_row.operator("dev.addon_warning_info", text="", icon='QUESTION', emboss=False)
+                op.message = f"Имя модуля изменилось с '{addon.prev_name}'. Нажмите Обновить."
+            elif addon.last_reload.startswith("Обнаружены изменения"):
+                time_row.alert = True
+                time_row.label(text=addon.last_reload, icon='ERROR')
+            elif addon.last_reload and addon.last_reload != _NEVER_RELOADED:
                 time_row.label(text=f"Обновлён в {addon.last_reload}")
             else:
                 time_row.label(text="Еще не обновлялся", icon='ERROR')
@@ -519,6 +823,13 @@ class DEV_PT_DevToolkitPanel(Panel):
         split = row.split(factor=0.5, align=True)
         split.prop(scene.dev_toolkit_settings, "autosave_on_reload")
         split.prop(scene.dev_toolkit_settings, "clear_console")
+        row = settings_box.row()
+        row.prop(scene.dev_toolkit_settings, "module_name_mode")
+        hint_row = settings_box.row()
+        if scene.dev_toolkit_settings.module_name_mode == 'BL_INFO':
+            hint_row.label(text="Рекомендуется: имя берется из названия аддона и автоматически очищается.", icon='INFO')
+        else:
+            hint_row.label(text="Имя будет взято из папки. Используйте, если аддон требует фиксированное имя.", icon='INFO')
 
 
 # ------------------------- РЕГИСТРАЦИЯ -------------------------
@@ -530,8 +841,9 @@ classes = [
     DEV_OT_RemoveAddon,
     DEV_OT_ReloadAddon,
     DEV_OT_ReloadSelectedAddons,
-    DEV_OT_ChangeAddonPath,
     DEV_OT_ChangeAddonName,
+    DEV_OT_AddonWarningInfo,
+    DEV_OT_RefreshAddonList,
     DEV_UL_AddonsList,
     DEV_PT_DevToolkitPanel,
 ]
@@ -546,9 +858,9 @@ def register():
 
 
 def unregister():
-    del bpy.types.Scene.dev_toolkit_addon_index
-    del bpy.types.Scene.dev_toolkit_addons
-    del bpy.types.Scene.dev_toolkit_settings
+    safe_delete_attr(bpy.types.Scene, "dev_toolkit_addon_index")
+    safe_delete_attr(bpy.types.Scene, "dev_toolkit_addons")
+    safe_delete_attr(bpy.types.Scene, "dev_toolkit_settings")
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
 
