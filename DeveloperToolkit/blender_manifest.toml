@@ -1,0 +1,16 @@
+schema_version = "1.0.0"
+id = "developer_toolkit"
+version = "1.1.0"
+name = "Developer Toolkit"
+tagline = "Package and reload Blender add-ons from local source folders"
+maintainer = "Gh0StCK"
+type = "add-on"
+website = "https://github.com/Gh0StCK/Developer-Toolkit"
+blender_version_min = "5.1.0"
+license = ["SPDX:MIT"]
+
+[permissions]
+files = "Read local source folders and build add-on archives"
+
+[build]
+paths_exclude_pattern = ["/.git/", "/.github/", "/.gitignore", "__pycache__/", "*.pyc", "/*.zip"]

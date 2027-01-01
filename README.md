@@ -41,7 +41,7 @@ Tell me thanks. 😊
 
 ## 🧩 Compatibility
 
-- ✅ Blender **4.4+**
+- ✅ Blender **5.1+**
 - 🛠 Designed for local source-based addon development
 - 💼 Works great with both single or multiple addon workflows
 
@@ -49,9 +49,9 @@ Tell me thanks. 😊
 
 ## 🚀 Installation
 
-1. 📥 Download the `.zip` archive from the [repository](#)  
-2. In Blender: `Edit > Preferences > Add-ons > Install...`  
-3. Choose `developer_toolkit.zip`  
+1. Use the contents of the `DeveloperToolkit/` subdirectory as the package root.
+2. Create a ZIP with `__init__.py` and `blender_manifest.toml` at its top level.
+3. In Blender, open Edit → Preferences → Add-ons → Install from Disk and select the ZIP.
 4. Enable the checkbox for **Developer Toolkit**  
 5. In the 3D Viewport: open **N-Panel > Dev tab**
 
